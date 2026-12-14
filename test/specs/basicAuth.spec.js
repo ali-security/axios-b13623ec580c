@@ -45,6 +45,22 @@ describe('basicAuth', function () {
     }, 100);
   });
 
+  it('should normalize nullish own HTTP Basic auth credentials to empty strings', function (done) {
+    axios('/foo', {
+      auth: {
+        username: undefined,
+        password: null
+      }
+    });
+
+    setTimeout(function () {
+      const request = jasmine.Ajax.requests.mostRecent();
+
+      expect(request.requestHeaders['Authorization']).toEqual('Basic Og==');
+      done();
+    }, 100);
+  });
+
   it('should accept HTTP Basic auth credentials with non-Latin1 characters in password', function (done) {
     axios('/foo', {
       auth: {

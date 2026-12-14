@@ -872,6 +872,22 @@ describe('supports http with nodejs', function () {
     });
   });
 
+  it('should normalize nullish own basic auth credentials to empty strings', function (done) {
+    server = http.createServer(function (req, res) {
+      res.end(req.headers.authorization);
+    }).listen(4444, function () {
+      axios.get('http://localhost:4444/', {
+        auth: {
+          username: undefined,
+          password: null
+        }
+      }).then(function (res) {
+        assert.equal(res.data, 'Basic ' + Buffer.from(':', 'utf8').toString('base64'));
+        done();
+      }).catch(done);
+    });
+  });
+
   it('should provides a default User-Agent header', function (done) {
     server = http.createServer(function (req, res) {
       res.end(req.headers['user-agent']);
@@ -1545,6 +1561,28 @@ describe('supports http with nodejs', function () {
 
         axios.get('http://localhost:4444/').then(function (res) {
           assert.equal(res.data, '4567', 'should not use proxy for domains in no_proxy');
+          done();
+        }).catch(done);
+      });
+    });
+  });
+
+  it('should not use proxy for 0.0.0.0 when no_proxy is localhost', function (done) {
+    var proxyRequests = 0;
+
+    server = http.createServer(function (req, res) {
+      res.end('bypassed');
+    }).listen(4444, '0.0.0.0', function () {
+      proxy = http.createServer(function (req, res) {
+        proxyRequests += 1;
+        res.end('proxied');
+      }).listen(4000, function () {
+        process.env.http_proxy = 'http://localhost:4000/';
+        process.env.no_proxy = 'localhost,127.0.0.1,::1';
+
+        axios.get('http://0.0.0.0:4444/').then(function (res) {
+          assert.equal(res.data, 'bypassed');
+          assert.equal(proxyRequests, 0, 'should not use proxy for 0.0.0.0');
           done();
         }).catch(done);
       });
