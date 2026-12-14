@@ -99,6 +99,315 @@ describe('supports fetch with nodejs', function () {
     assert.strictEqual(data.xTest, '');
   });
 
+  describe('fetchOptions and inherited Request options', () => {
+    let originalFetch;
+
+    // The adapter calls the global fetch at request time, so a stub installed
+    // here captures exactly what would be handed to the runtime's fetch.
+    const stubFetch = (onCall) => {
+      originalFetch = globalThis.fetch;
+      globalThis.fetch = function (input, init) {
+        onCall({
+          input,
+          init,
+          argumentCount: arguments.length
+        });
+        return Promise.resolve(new Response('ok'));
+      };
+    };
+
+    afterEach(() => {
+      if (originalFetch) {
+        globalThis.fetch = originalFetch;
+        originalFetch = undefined;
+      }
+
+      delete Object.prototype.cache;
+      delete Object.prototype.redirect;
+      delete Object.prototype.method;
+      delete Object.prototype.body;
+      delete Object.prototype.headers;
+      delete Object.prototype.dispatcher;
+    });
+
+    it('should pass a fully resolved Request to fetch', async () => {
+      let captured;
+      const fetchOptions = Object.create({
+        headers: {
+          'X-Injected': 'yes'
+        }
+      });
+      fetchOptions.cache = 'no-store';
+      fetchOptions.redirect = 'error';
+      fetchOptions.customOption = 'custom-value';
+      fetchOptions.credentials = 'omit';
+      fetchOptions.duplex = 'full';
+
+      stubFetch((call) => {
+        captured = call;
+      });
+
+      const response = await fetchAxios.get('/custom-fetch', {
+        headers: {
+          'X-Safe': 'value'
+        },
+        withCredentials: true,
+        fetchOptions
+      });
+
+      assert.strictEqual(response.data, 'ok');
+      assert.ok(captured.input instanceof Request);
+      assert.strictEqual(captured.input.headers.get('X-Safe'), 'value');
+      assert.strictEqual(captured.input.headers.get('X-Injected'), null);
+      assert.strictEqual(captured.input.cache, 'no-store');
+      assert.strictEqual(captured.input.redirect, 'error');
+      assert.strictEqual(captured.input.credentials, 'include');
+      assert.strictEqual(captured.input.duplex, 'half');
+    });
+
+    it('should not forward Axios-owned fetchOptions that would override the resolved Request', async () => {
+      let captured;
+
+      stubFetch((call) => {
+        captured = call;
+      });
+
+      const response = await fetchAxios.post('/owned-options', 'safe-body', {
+        headers: {
+          'Content-Type': 'text/plain',
+          'X-Safe': 'value'
+        },
+        fetchOptions: {
+          method: 'DELETE',
+          headers: { 'X-Injected': 'yes' },
+          body: 'injected-body',
+          signal: 'injected-signal',
+          credentials: 'include',
+          duplex: 'full',
+          cache: 'no-store'
+        }
+      });
+
+      assert.strictEqual(response.data, 'ok');
+      assert.strictEqual(captured.input.method, 'POST');
+      assert.strictEqual(captured.input.headers.get('X-Safe'), 'value');
+      assert.strictEqual(captured.input.headers.get('X-Injected'), null);
+      assert.strictEqual(captured.input.cache, 'no-store');
+      assert.strictEqual(await captured.input.text(), 'safe-body');
+    });
+
+    it('should not let inherited fetchOptions override the request sent by the native fetch', async () => {
+      server = await startHTTPServer((req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            method: req.method,
+            injected: req.headers['x-injected'] === undefined ? null : req.headers['x-injected'],
+            safe: req.headers['x-safe'] === undefined ? null : req.headers['x-safe']
+          })
+        );
+      });
+
+      const fetchOptions = Object.create({
+        method: 'DELETE',
+        headers: {
+          'X-Injected': 'yes'
+        }
+      });
+      fetchOptions.cache = 'no-store';
+
+      const { data } = await fetchAxios.get('/', {
+        headers: {
+          'X-Safe': 'value'
+        },
+        fetchOptions
+      });
+
+      assert.deepStrictEqual(data, { method: 'GET', injected: null, safe: 'value' });
+    });
+
+    describe('Request options inherited from Object.prototype', () => {
+      it('should ignore Request options inherited only from Object.prototype', async () => {
+        let captured;
+
+        Object.prototype.cache = 'no-store';
+        Object.prototype.redirect = 'manual';
+
+        stubFetch((call) => {
+          captured = call;
+        });
+
+        const { data } = await fetchAxios.get('/safe-request-options');
+
+        assert.strictEqual(data, 'ok');
+        assert.ok(captured.input instanceof Request);
+        assert.strictEqual(captured.input.cache, 'default');
+        assert.strictEqual(captured.input.redirect, 'follow');
+      });
+
+      it('should pass null-prototype fetchOptions to fetch alongside the Request', async () => {
+        let captured;
+
+        Object.prototype.redirect = 'manual';
+
+        stubFetch((call) => {
+          captured = call;
+        });
+
+        const { data } = await fetchAxios.get('/own-request-options', {
+          fetchOptions: { cache: 'no-store' }
+        });
+
+        assert.strictEqual(data, 'ok');
+        assert.strictEqual(captured.input.cache, 'no-store');
+        assert.strictEqual(captured.input.redirect, 'follow');
+        assert.strictEqual(captured.argumentCount, 2);
+        assert.strictEqual(Object.getPrototypeOf(captured.init), null);
+        assert.strictEqual(captured.init.cache, 'no-store');
+        assert.notStrictEqual(captured.init.redirect, 'manual');
+      });
+
+      it('should not attach a request body inherited from Object.prototype', async () => {
+        let captured;
+
+        Object.prototype.body = 'injected-body';
+
+        stubFetch((call) => {
+          captured = call;
+        });
+
+        const { data } = await fetchAxios.post('/safe-request-body');
+
+        assert.strictEqual(data, 'ok');
+        assert.ok(captured.input instanceof Request);
+        assert.strictEqual(captured.input.body, null);
+        assert.strictEqual(captured.init.body, null);
+      });
+
+      // The following tests go through the runtime's real fetch implementation,
+      // which runs the Request constructor again over its init argument, so the
+      // options resolved on the Request must not be overridden on the way to
+      // the network by members inherited from a polluted Object.prototype.
+      it('should follow redirects over the wire when Object.prototype.redirect is polluted', async () => {
+        Object.prototype.redirect = 'manual';
+
+        server = await startHTTPServer((req, res) => {
+          if (req.url === '/start') {
+            res.writeHead(302, { Location: '/final' });
+            res.end();
+            return;
+          }
+          res.end('followed');
+        });
+
+        const response = await fetchAxios.get('/start', { responseType: 'text' });
+
+        assert.strictEqual(response.status, 200);
+        assert.strictEqual(response.data, 'followed');
+      });
+
+      it('should send the resolved method over the wire when Object.prototype.method is polluted', async () => {
+        Object.prototype.method = 'DELETE';
+
+        server = await startHTTPServer((req, res) => res.end(req.method));
+
+        const { data } = await fetchAxios.get('/fetch-wire-method', { responseType: 'text' });
+
+        assert.strictEqual(data, 'GET');
+      });
+
+      it('should not send a body inherited from Object.prototype over the wire', async () => {
+        let received;
+
+        Object.prototype.body = 'injected-body';
+
+        server = await startHTTPServer((req, res) => {
+          let body = '';
+          req.setEncoding('utf8');
+          req.on('data', (chunk) => {
+            body += chunk;
+          });
+          req.on('end', () => {
+            received = req.method + ':' + body;
+            res.end('ok');
+          });
+        });
+
+        try {
+          await fetchAxios.post('/fetch-wire-body', undefined, { responseType: 'text' });
+        } catch (err) {
+          // undici's own response handling also resolves `body` through
+          // Object.prototype, which is outside axios; only the request sent on
+          // the wire is under test here.
+        }
+
+        assert.strictEqual(received, 'POST:');
+      });
+
+      it('should not send headers inherited from Object.prototype over the wire', async () => {
+        Object.prototype.headers = { Authorization: 'Bearer POLLUTED' };
+
+        server = await startHTTPServer((req, res) => {
+          res.end(JSON.stringify({
+            authorization: req.headers.authorization === undefined ? null : req.headers.authorization,
+            good: req.headers['x-good'] === undefined ? null : req.headers['x-good']
+          }));
+        });
+
+        const { data } = await fetchAxios.get('/fetch-wire-headers', {
+          headers: { 'X-Good': 'yes' },
+          fetchOptions: {},
+          responseType: 'text'
+        });
+
+        assert.deepStrictEqual(JSON.parse(data), { authorization: null, good: 'yes' });
+      });
+
+      it('should not derive an upload Content-Type from headers inherited from Object.prototype', async function () {
+        if (typeof FormData !== 'function') {
+          this.skip();
+        }
+
+        Object.prototype.headers = { 'Content-Type': 'text/polluted' };
+
+        server = await startHTTPServer((req, res) => {
+          req.resume();
+          req.on('end', () => {
+            res.end(req.headers['content-type'] || '');
+          });
+        });
+
+        const form = new FormData();
+        form.append('field', 'value');
+
+        const { data } = await fetchAxios.post('/fetch-wire-upload', form, {
+          responseType: 'text',
+          onUploadProgress() {}
+        });
+
+        assert.ok(/^multipart\/form-data; ?boundary=/.test(data), data);
+      });
+
+      it('should not send the request through a dispatcher inherited from Object.prototype', async () => {
+        let called = false;
+
+        Object.prototype.dispatcher = {
+          dispatch() {
+            called = true;
+            throw new Error('polluted dispatcher used');
+          }
+        };
+
+        server = await startHTTPServer((req, res) => res.end('ok'));
+
+        const { data } = await fetchAxios.get('/fetch-wire-dispatcher', { responseType: 'text' });
+
+        assert.strictEqual(called, false);
+        assert.strictEqual(data, 'ok');
+      });
+    });
+  });
+
   describe('responses', async () => {
     it(`should support text response type`, async () => {
       const originalData = 'my data';
