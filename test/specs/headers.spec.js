@@ -158,4 +158,68 @@ describe('headers', function () {
     });
 
   });
+
+  it('should sanitize request headers containing CRLF characters', function (done) {
+    axios('/foo', {
+      headers: {
+        'x-test': '\tok\r\nInjected: yes '
+      }
+    }).catch(function (err) {
+      done(err);
+    });
+
+    getAjaxRequest().then(function (request) {
+      testHeaderValue(request.requestHeaders, 'x-test', 'okInjected: yes');
+      testHeaderValue(request.requestHeaders, 'Injected', undefined);
+      done();
+    }).catch(done);
+  });
+
+  it('should allow request interceptors to encode Unicode header values before XHR sends them', function (done) {
+    const instance = axios.create({adapter: 'xhr'});
+
+    instance.interceptors.request.use(function (config) {
+      config.headers.oprtName = encodeURIComponent(config.headers.oprtName);
+      return config;
+    });
+
+    const promise = instance.get('/foo', {
+      headers: {
+        oprtName: '请求用户'
+      }
+    });
+
+    getAjaxRequest().then(function (request) {
+      expect(request.requestHeaders.oprtName).toBe(encodeURIComponent('请求用户'));
+
+      request.respondWith({
+        status: 200
+      });
+
+      return promise;
+    }).then(function () {
+      done();
+    }).catch(done.fail);
+  });
+
+  it('should sanitize unencoded Unicode headers before passing them to XHR', function (done) {
+    const promise = axios.get('/foo', {
+      adapter: 'xhr',
+      headers: {
+        oprtName: '请求用户'
+      }
+    });
+
+    getAjaxRequest().then(function (request) {
+      expect(request.requestHeaders.oprtName).toBe('');
+
+      request.respondWith({
+        status: 200
+      });
+
+      return promise;
+    }).then(function () {
+      done();
+    }).catch(done.fail);
+  });
 });
